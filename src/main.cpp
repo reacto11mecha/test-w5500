@@ -2,28 +2,17 @@
 #include <SPI.h>
 #include <Ethernet.h>
 #include <PubSubClient.h>
+#include <Preferences.h>
 
-// Pin W5500 (Deretan kanan: VIN - EN)
-#define W5500_SCK  14
-#define W5500_MISO 27
-#define W5500_MOSI 13
-#define W5500_CS   26
-#define W5500_RST  25
+// ================= PIN HARDWARE =================
+#define W5500_SCK   14
+#define W5500_MISO  27
+#define W5500_MOSI  13
+#define W5500_CS    26
+#define W5500_RST   25
+#define BTN_MAINT   0   // Tombol BOOT (Active LOW)
 
-// Konfigurasi Jaringan
-byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
-IPAddress fallbackIP(192, 168, 0, 177);
-IPAddress gateway(192, 168, 0, 1);
-IPAddress subnet(255, 255, 255, 0);
-
-// Konfigurasi MQTT
-const IPAddress mqttServer(192, 168, 0, 7);
-const uint16_t mqttPort = 1883;
-const char* mqttTopic = "esp32/w5500/test";
-
-// Objek Ethernet, WebServer (port 80), dan MQTT
-
-// Tambahkan wrapper ini untuk mengatasi pure virtual Server::begin(uint16_t) di ESP32
+// ================= WRAPPER ESP32 =================
 class ESP32EthernetServer : public EthernetServer {
 public:
   ESP32EthernetServer(uint16_t port) : EthernetServer(port) {}
@@ -32,141 +21,376 @@ public:
   }
 };
 
-// Ganti baris EthernetServer server(80); menjadi:
+// ================= STRUKTUR & STATE =================
+struct NetConfig {
+  bool maintMode;
+  bool useDhcp;
+  bool mqttAutoGw;
+  String staticIp;
+  String gateway;
+  String subnet;
+  String mqttIp;
+};
+
+enum SystemState {
+  STATE_NET_INIT,
+  STATE_NORMAL_RUN,
+  STATE_MAINT_AUTO,
+  STATE_MAINT_MANUAL
+};
+
+// ================= VARIABEL GLOBAL =================
+byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+const uint16_t MQTT_PORT = 1883;
+const char* MQTT_TOPIC   = "esp32/w5500/test";
+
+Preferences prefs;
+NetConfig cfg;
+volatile SystemState currentState = STATE_NET_INIT;
+
 ESP32EthernetServer server(80);
 EthernetClient ethMqttClient;
 PubSubClient mqttClient(ethMqttClient);
 
-unsigned long lastPublishMs = 0;
-unsigned long lastReconnectMs = 0;
-uint32_t msgCounter = 0;
+IPAddress activeMqttIp;
+bool webServerStarted = false;
+uint8_t mqttFailCount = 0;
+uint32_t msgCounter   = 0;
 
+// ================= HELPER NVS =================
+void loadConfig() {
+  prefs.begin("netcfg", true);
+  cfg.maintMode  = prefs.getBool("maint", false);
+  cfg.useDhcp    = prefs.getBool("dhcp", true);
+  cfg.mqttAutoGw = prefs.getBool("autogw", false);
+  cfg.staticIp   = prefs.getString("ip", "192.168.0.177");
+  cfg.gateway    = prefs.getString("gw", "192.168.0.1");
+  cfg.subnet     = prefs.getString("sn", "255.255.255.0");
+  cfg.mqttIp     = prefs.getString("mqtt", "192.168.0.2");
+  prefs.end();
+}
+
+void saveConfig() {
+  prefs.begin("netcfg", false);
+  prefs.putBool("maint", cfg.maintMode);
+  prefs.putBool("dhcp", cfg.useDhcp);
+  prefs.putBool("autogw", cfg.mqttAutoGw);
+  prefs.putString("ip", cfg.staticIp);
+  prefs.putString("gw", cfg.gateway);
+  prefs.putString("sn", cfg.subnet);
+  prefs.putString("mqtt", cfg.mqttIp);
+  prefs.end();
+}
+
+const char* getStateName(SystemState s) {
+  switch (s) {
+    case STATE_NET_INIT:     return "NET_INIT";
+    case STATE_NORMAL_RUN:   return "NORMAL_RUN";
+    case STATE_MAINT_AUTO:   return "MAINT_AUTO";
+    case STATE_MAINT_MANUAL: return "MAINT_MANUAL";
+    default:                 return "UNKNOWN";
+  }
+}
+
+void setState(SystemState newState) {
+  if (currentState == newState) return;
+  currentState = newState;
+  Serial.printf("[STATE] -> %s\n", getStateName(currentState));
+
+  if ((currentState == STATE_MAINT_AUTO || currentState == STATE_MAINT_MANUAL) && !webServerStarted) {
+    server.begin();
+    webServerStarted = true;
+    Serial.print("[WEB] Web Maintenance AKTIF di http://");
+    Serial.println(Ethernet.localIP());
+  }
+}
+
+// ================= INISIALISASI W5500 (FIXED) =================
 void resetW5500() {
   pinMode(W5500_RST, OUTPUT);
   digitalWrite(W5500_RST, LOW);
-  delay(50);
+  vTaskDelay(pdMS_TO_TICKS(50));
   digitalWrite(W5500_RST, HIGH);
-  delay(200);
+  vTaskDelay(pdMS_TO_TICKS(300)); // Beri waktu chip bangun
+}
+
+bool initNetwork() {
+  resetW5500();
+  Ethernet.init(W5500_CS);
+
+  bool dhcpOk = false;
+  if (cfg.useDhcp) {
+    Serial.println("[ETH] Mencoba DHCP (timeout 5 detik)...");
+    // Wajib panggil Ethernet.begin() DULU sebelum cek hardwareStatus()
+    if (Ethernet.begin(mac, 5000, 2000) != 0) {
+      dhcpOk = true;
+      Serial.println("[ETH] DHCP Berhasil.");
+    } else {
+      Serial.println("[ETH] DHCP Gagal.");
+    }
+  }
+
+  if (!dhcpOk) {
+    IPAddress ip, gw, sn;
+    ip.fromString(cfg.staticIp);
+    gw.fromString(cfg.gateway);
+    sn.fromString(cfg.subnet);
+    Ethernet.begin(mac, ip, gw, gw, sn);
+    Serial.println("[ETH] Menggunakan Static IP.");
+  }
+
+  // Baru cek hardwareStatus() SETELAH Ethernet.begin()
+  if (Ethernet.hardwareStatus() == EthernetNoHardware) {
+    Serial.println("[ETH] ERROR: W5500 tidak terdeteksi! Cek kabel SPI.");
+    return false;
+  }
+
+  // Cek apakah kabel LAN terpasang (beri waktu PHY settle 500ms)
+  vTaskDelay(pdMS_TO_TICKS(500));
+  if (Ethernet.linkStatus() == LinkOFF) {
+    Serial.println("[ETH] Kabel LAN belum terpasang, menunggu...");
+    return false;
+  }
+
+  Serial.print("[ETH] IP Address : ");
+  Serial.println(Ethernet.localIP());
+  Serial.print("[ETH] Gateway    : ");
+  Serial.println(Ethernet.gatewayIP());
+
+  if (cfg.mqttAutoGw) {
+    activeMqttIp = Ethernet.gatewayIP();
+  } else {
+    activeMqttIp.fromString(cfg.mqttIp);
+  }
+  Serial.print("[MQTT] Target    : ");
+  Serial.println(activeMqttIp);
+  mqttClient.setServer(activeMqttIp, MQTT_PORT);
+
+  mqttFailCount = 0;
+  return true;
+}
+
+// ================= WEB SERVER MAINTENANCE =================
+String getQueryParam(const String& req, const String& key) {
+  int start = req.indexOf(key + "=");
+  if (start == -1) return "";
+  start += key.length() + 1;
+  int end = req.indexOf('&', start);
+  int space = req.indexOf(' ', start);
+  if (end == -1 || (space != -1 && space < end)) end = space;
+  if (end == -1) end = req.length();
+  return req.substring(start, end);
 }
 
 void handleWebServer() {
   EthernetClient client = server.available();
   if (!client) return;
 
+  String reqLine = "";
+  bool isFirstLine = true;
   bool currentLineIsBlank = true;
   unsigned long timeout = millis() + 2000;
 
   while (client.connected() && millis() < timeout) {
     if (client.available()) {
       char c = client.read();
+      if (isFirstLine) {
+        if (c == '\n') isFirstLine = false;
+        else if (c != '\r') reqLine += c;
+      }
       if (c == '\n' && currentLineIsBlank) {
-        // Kirim HTTP Response sederhana
-        client.println("HTTP/1.1 200 OK");
-        client.println("Content-Type: text/html");
-        client.println("Connection: close");
-        client.println();
+        if (reqLine.startsWith("GET /save?")) {
+          cfg.useDhcp    = (getQueryParam(reqLine, "dhcp") == "1");
+          cfg.mqttAutoGw = (getQueryParam(reqLine, "autogw") == "1");
+          cfg.maintMode  = (getQueryParam(reqLine, "maint") == "1");
+
+          String vIp   = getQueryParam(reqLine, "ip");
+          String vGw   = getQueryParam(reqLine, "gw");
+          String vSn   = getQueryParam(reqLine, "sn");
+          String vMqtt = getQueryParam(reqLine, "mqtt");
+
+          if (vIp.length() >= 7)   cfg.staticIp = vIp;
+          if (vGw.length() >= 7)   cfg.gateway  = vGw;
+          if (vSn.length() >= 7)   cfg.subnet   = vSn;
+          if (vMqtt.length() >= 7) cfg.mqttIp   = vMqtt;
+
+          saveConfig();
+
+          client.println("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n");
+          client.println("<html><body style='font-family:sans-serif;padding:20px;'>");
+          client.println("<h3>Konfigurasi Tersimpan ke NVS!</h3><p>ESP32 sedang reboot...</p>");
+          client.println("</body></html>");
+          vTaskDelay(pdMS_TO_TICKS(100));
+          client.stop();
+          vTaskDelay(pdMS_TO_TICKS(300));
+          ESP.restart();
+          return;
+        }
+
+        client.println("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n");
         client.println("<!DOCTYPE HTML><html><head><meta charset='utf-8'>");
-        client.println("<meta http-equiv='refresh' content='5'>");
-        client.println("<title>ESP32 W5500 Test</title></head>");
-        client.println("<body style='font-family:sans-serif; padding:20px;'>");
-        client.println("<h2>ESP32 + W5500 Web Server</h2>");
-        client.print("<p><b>IP ESP32:</b> ");
-        client.print(Ethernet.localIP());
-        client.println("</p>");
-        client.print("<p><b>Status MQTT (192.168.0.2):</b> ");
-        client.print(mqttClient.connected() ? "TERHUBUNG" : "TERPUTUS");
-        client.println("</p>");
-        client.print("<p><b>Pesan MQTT Terkirim:</b> ");
-        client.print(msgCounter);
-        client.println("</p>");
-        client.print("<p><b>Uptime:</b> ");
-        client.print(millis() / 1000);
-        client.println(" detik</p>");
+        client.println("<meta name='viewport' content='width=device-width,initial-scale=1'>");
+        client.println("<title>ESP32 Maintenance</title>");
+        client.println("<style>body{font-family:sans-serif;max-width:420px;margin:20px auto;padding:0 15px;}");
+        client.println("label{display:block;margin-top:10px;font-weight:bold;}");
+        client.println("input[type=text]{width:100%;padding:6px;box-sizing:border-box;}");
+        client.println("button{margin-top:16px;padding:10px 16px;width:100%;cursor:pointer;}</style></head><body>");
+
+        client.println("<h2>ESP32 W5500 Maintenance</h2>");
+        client.printf("<p><b>State:</b> %s<br><b>IP Aktif:</b> %s<br><b>Target MQTT:</b> %s</p><hr>",
+                      getStateName(currentState),
+                      Ethernet.localIP().toString().c_str(),
+                      activeMqttIp.toString().c_str());
+
+        client.println("<form action='/save' method='GET'>");
+        client.printf("<label><input type='checkbox' name='dhcp' value='1' %s> Gunakan DHCP (Fallback Static)</label>",
+                      cfg.useDhcp ? "checked" : "");
+        client.printf("<label>Static IP:</label><input type='text' name='ip' value='%s'>", cfg.staticIp.c_str());
+        client.printf("<label>Gateway:</label><input type='text' name='gw' value='%s'>", cfg.gateway.c_str());
+        client.printf("<label>Subnet:</label><input type='text' name='sn' value='%s'>", cfg.subnet.c_str());
+        client.printf("<label><input type='checkbox' name='autogw' value='1' %s> MQTT Auto-Gateway (Direct Laptop)</label>",
+                      cfg.mqttAutoGw ? "checked" : "");
+        client.printf("<label>MQTT Broker IP (Manual):</label><input type='text' name='mqtt' value='%s'>", cfg.mqttIp.c_str());
+        client.printf("<label><input type='checkbox' name='maint' value='1' %s> Tetap di Maintenance Mode saat Boot</label>",
+                      cfg.maintMode ? "checked" : "");
+        client.println("<button type='submit'>Simpan & Reboot</button></form>");
         client.println("</body></html>");
         break;
       }
-      if (c == '\n') {
-        currentLineIsBlank = true;
-      } else if (c != '\r') {
-        currentLineIsBlank = false;
-      }
+      if (c == '\n') currentLineIsBlank = true;
+      else if (c != '\r') currentLineIsBlank = false;
     }
   }
-  delay(5);
+  vTaskDelay(pdMS_TO_TICKS(5));
   client.stop();
 }
 
-void handleMqtt() {
-  if (!mqttClient.connected()) {
-    // Reconnect non-blocking tiap 5 detik agar web server tidak macet
-    if (millis() - lastReconnectMs >= 5000) {
-      lastReconnectMs = millis();
-      Serial.print("[MQTT] Menghubungkan ke 192.168.0.2... ");
-      if (mqttClient.connect("esp32-w5500-client")) {
-        Serial.println("BERHASIL");
-      } else {
-        Serial.print("GAGAL, rc=");
-        Serial.println(mqttClient.state());
+// ================= TASK 1: TOMBOL FISIK (CORE 0) =================
+void taskButton(void* pvParameters) {
+  pinMode(BTN_MAINT, INPUT_PULLUP);
+  uint32_t holdMs = 0;
+
+  for (;;) {
+    if (digitalRead(BTN_MAINT) == LOW) {
+      holdMs += 50;
+      if (holdMs >= 3000) {
+        cfg.maintMode = !cfg.maintMode;
+        saveConfig();
+        Serial.printf("\n[BTN] Toggle Maintenance Mode -> %s. Rebooting...\n",
+                      cfg.maintMode ? "ON" : "OFF");
+        vTaskDelay(pdMS_TO_TICKS(300));
+        ESP.restart();
       }
-    }
-    return;
-  }
-
-  mqttClient.loop();
-
-  // Kirim data dummy tiap 5 detik
-  if (millis() - lastPublishMs >= 5000) {
-    lastPublishMs = millis();
-    msgCounter++;
-
-    char payload[96];
-    snprintf(payload, sizeof(payload),
-             "{\"device\":\"esp32-w5500\",\"count\":%lu,\"uptime\":%lu}",
-             (unsigned long)msgCounter, millis() / 1000);
-
-    if (mqttClient.publish(mqttTopic, payload)) {
-      Serial.print("[MQTT] Publish -> ");
-      Serial.println(payload);
     } else {
-      Serial.println("[MQTT] Gagal publish!");
+      holdMs = 0;
     }
+    vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
 
+// ================= TASK 2: JARINGAN & STATE MACHINE (CORE 1) =================
+void taskNetwork(void* pvParameters) {
+  // Inisialisasi SPI sekali saja di awal
+  SPI.begin(W5500_SCK, W5500_MISO, W5500_MOSI, W5500_CS);
+
+  unsigned long lastMqttTryMs   = 0;
+  unsigned long lastPublishMs   = 0;
+  unsigned long lastLinkCheckMs = 0;
+
+  for (;;) {
+    // 1. Cek kabel LAN tiap 2 detik jika sudah terhubung
+    if (currentState != STATE_NET_INIT && (millis() - lastLinkCheckMs >= 2000)) {
+      lastLinkCheckMs = millis();
+      if (Ethernet.linkStatus() == LinkOFF) {
+        Serial.println("[ETH] Kabel LAN terputus!");
+        mqttClient.disconnect();
+        setState(STATE_NET_INIT);
+      }
+    }
+
+    // 2. Eksekusi sesuai State
+    switch (currentState) {
+      case STATE_NET_INIT:
+        if (initNetwork()) {
+          lastMqttTryMs = 0;
+          setState(cfg.maintMode ? STATE_MAINT_MANUAL : STATE_NORMAL_RUN);
+        } else {
+          vTaskDelay(pdMS_TO_TICKS(2000)); // Tunggu 2 detik sebelum coba init lagi
+        }
+        break;
+
+      case STATE_NORMAL_RUN:
+      case STATE_MAINT_AUTO: {
+        Ethernet.maintain();
+
+        if (currentState == STATE_MAINT_AUTO) {
+          handleWebServer();
+        }
+
+        if (!mqttClient.connected()) {
+          unsigned long retryInterval = (currentState == STATE_MAINT_AUTO) ? 10000 : 3000;
+          if (lastMqttTryMs == 0 || (millis() - lastMqttTryMs >= retryInterval)) {
+            lastMqttTryMs = millis();
+            Serial.printf("[MQTT] Menghubungkan ke %s... ", activeMqttIp.toString().c_str());
+
+            if (mqttClient.connect("esp32-w5500-client")) {
+              Serial.println("BERHASIL");
+              mqttFailCount = 0;
+              if (currentState == STATE_MAINT_AUTO) {
+                setState(STATE_NORMAL_RUN);
+              }
+            } else {
+              Serial.printf("GAGAL (rc=%d)\n", mqttClient.state());
+              mqttFailCount++;
+              if (currentState == STATE_NORMAL_RUN && mqttFailCount >= 3) {
+                Serial.println("[MQTT] Gagal 3x -> Aktifkan Web Maintenance otomatis.");
+                setState(STATE_MAINT_AUTO);
+              }
+            }
+          }
+        } else {
+          mqttClient.loop();
+          if (millis() - lastPublishMs >= 5000) {
+            lastPublishMs = millis();
+            msgCounter++;
+            char payload[96];
+            snprintf(payload, sizeof(payload),
+                     "{\"device\":\"esp32-w5500\",\"count\":%lu,\"uptime\":%lu}",
+                     (unsigned long)msgCounter, millis() / 1000);
+            if (mqttClient.publish(MQTT_TOPIC, payload)) {
+              Serial.printf("[MQTT] Publish -> %s\n", payload);
+            }
+          }
+        }
+        break;
+      }
+
+      case STATE_MAINT_MANUAL:
+        Ethernet.maintain();
+        handleWebServer();
+        break;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10)); // Yield ke scheduler RTOS
+  }
+}
+
+// ================= SETUP & LOOP =================
 void setup() {
   Serial.begin(115200);
   delay(500);
-  Serial.println("\n=== Start ESP32 W5500 ===");
+  Serial.println("\n=== ESP32 W5500 (FreeRTOS) ===");
 
-  // 1. Hard reset W5500
-  resetW5500();
+  loadConfig();
+  Serial.printf("[NVS] maint=%d, dhcp=%d, autogw=%d, ip=%s, mqtt=%s\n",
+                cfg.maintMode, cfg.useDhcp, cfg.mqttAutoGw,
+                cfg.staticIp.c_str(), cfg.mqttIp.c_str());
 
-  // 2. Remap SPI ke deretan kanan & init CS
-  SPI.begin(W5500_SCK, W5500_MISO, W5500_MOSI, W5500_CS);
-  Ethernet.init(W5500_CS);
-
-  // 3. Mulai Ethernet (DHCP dulu, fallback ke Static IP)
-  Serial.println("[ETH] Mencoba DHCP...");
-  if (Ethernet.begin(mac) == 0) {
-    Serial.println("[ETH] DHCP gagal, cek hardware...");
-    if (Ethernet.hardwareStatus() == EthernetNoHardware) {
-      Serial.println("[ETH] ERROR: Modul W5500 tidak terdeteksi! Cek kabel SPI & power.");
-      while (true) delay(1000);
-    }
-    Serial.println("[ETH] Menggunakan Static IP fallback.");
-    Ethernet.begin(mac, fallbackIP, gateway, gateway, subnet);
-  }
-
-  Serial.print("[ETH] IP Address: ");
-  Serial.println(Ethernet.localIP());
-
-  // 4. Mulai Web Server & Setup MQTT
-  server.begin();
-  mqttClient.setServer(mqttServer, mqttPort);
+  xTaskCreatePinnedToCore(taskButton,  "ButtonTask",  2048, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(taskNetwork, "NetworkTask", 6144, NULL, 2, NULL, 1);
 }
 
 void loop() {
-  Ethernet.maintain();
-  handleWebServer();
-  handleMqtt();
+  // Tidak dipakai, semua dikerjakan oleh FreeRTOS tasks
+  vTaskDelay(pdMS_TO_TICKS(1000));
 }
